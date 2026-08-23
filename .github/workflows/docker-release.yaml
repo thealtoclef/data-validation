@@ -1,0 +1,30 @@
+name: Release Docker Image
+
+on:
+  workflow_dispatch: # for manual testing
+    inputs:
+      runs_on:
+        description: "Runs on"
+        default: self-hosted
+        required: false
+        type: string
+      platforms:
+        description: "Platforms to build for"
+        default: linux/amd64
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  call-docker-release:
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    uses: thealtoclef/modular-automations/.github/workflows/docker-release.yaml@94cfda66dfbafe08bc2f29d0ab3552e04c1a2541 # main
+    with:
+      runs_on: ${{ github.event.inputs.runs_on || 'self-hosted' }}
+      platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
+      force_build: true
