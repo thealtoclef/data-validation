@@ -96,6 +96,10 @@ CONNECTION_SOURCE_FIELDS = {
             '(Optional) GCP BigQuery API endpoint (e.g. "https://bigquery-mypsc.p.googleapis.com")',
         ],
         [
+            "use_databoost",
+            "(Optional) Run plain row scans (row validation) through Data Boost; aggregate, window, ORDER BY and limited queries (column validation, generate-partitions, random rows) use the default path; no fallback on error; needs spanner.databases.useDataBoost IAM",
+        ],
+        [
             "storage_api_endpoint",
             '(Optional) GCP BigQuery Storage API endpoint (e.g. "https://bigquerystorage-mypsc.p.googleapis.com")',
         ],

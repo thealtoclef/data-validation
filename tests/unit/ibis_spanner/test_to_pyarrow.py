@@ -413,3 +413,161 @@ def test_backend_to_pyarrow_aggregate():
     result = backend.to_pyarrow(expr)
 
     assert result.to_pylist() == [{"count": 3, "sum__col": decimal.Decimal("6.5")}]
+
+
+class _FakeBatchSnapshot:
+    """Stand-in for google-cloud-spanner's BatchSnapshot, one result per partition."""
+
+    def __init__(self, partition_results):
+        self._partition_results = partition_results
+        self.closed = False
+        self.sql = None
+        self.data_boost_enabled = None
+
+    def generate_query_batches(self, sql, data_boost_enabled=False):
+        self.sql = sql
+        self.data_boost_enabled = data_boost_enabled
+        return [{"partition": i} for i in range(len(self._partition_results))]
+
+    def process(self, batch):
+        assert not self.closed, "partition processed after the batch snapshot closed"
+        return self._partition_results[batch["partition"]]
+
+
+def _databoost_backend(fields, partition_rows, use_databoost=True):
+    """Return a Backend with use_databoost set, and its fake BatchSnapshot."""
+    backend, snapshots = _backend(fields, [])
+    backend.use_databoost = use_databoost
+    batch_snapshot = _FakeBatchSnapshot(
+        [_FakeResult(fields, rows) for rows in partition_rows]
+    )
+
+    def _close():
+        batch_snapshot.closed = True
+
+    batch_snapshot.close = _close
+    backend.database_name.batch_snapshot.return_value = batch_snapshot
+    return backend, snapshots, batch_snapshot
+
+
+def test_backend_to_pyarrow_databoost_scan():
+    """A plain row scan runs as a Data Boost partitioned query and keeps Spanner types."""
+    backend, snapshots, batch_snapshot = _databoost_backend(
+        ALL_TYPE_FIELDS, [[ALL_TYPE_ROW], [], [NULL_ROW]]
+    )
+    table = ibis.table(IBIS_SCHEMA, name="dvt_core_types")
+
+    result = backend.to_pyarrow(table)
+
+    assert snapshots == []
+    backend.instance.database.assert_not_called()
+    assert batch_snapshot.data_boost_enabled is True
+    assert "dvt_core_types" in batch_snapshot.sql
+    assert batch_snapshot.closed
+    assert result.num_rows == 2
+    assert result.schema.field("col_numeric").type == pyarrow.decimal128(38, 9)
+    assert result.column("col_bytes").to_pylist() == [b"\x00\xffbinary", None]
+
+
+def test_backend_to_pyarrow_databoost_no_rows():
+    """No partitions, or partitions without field metadata, fall back to the expected schema."""
+    backend, _, batch_snapshot = _databoost_backend(ALL_TYPE_FIELDS, [])
+    table = ibis.table(IBIS_SCHEMA, name="dvt_core_types")
+
+    result = backend.to_pyarrow(table)
+
+    assert batch_snapshot.closed
+    assert result.num_rows == 0
+    assert result.schema == table.schema().to_pyarrow()
+
+
+def test_backend_to_pyarrow_databoost_error_propagates():
+    """No fallback: a Data Boost failure is raised, the default snapshot is not used."""
+    backend, snapshots, batch_snapshot = _databoost_backend(ALL_TYPE_FIELDS, [[]])
+
+    def _raise(sql, data_boost_enabled=False):
+        raise PermissionError("spanner.databases.useDataBoost")
+
+    batch_snapshot.generate_query_batches = _raise
+    table = ibis.table(IBIS_SCHEMA, name="dvt_core_types")
+
+    with pytest.raises(PermissionError):
+        backend.to_pyarrow(table)
+    assert batch_snapshot.closed
+    assert snapshots == []
+
+
+def _window_expr(table):
+    window = ibis.window(order_by=table.id)
+    return table.select(table.id, pos=ibis.row_number().over(window))
+
+
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda t: t.aggregate(count=t.count()), id="aggregate"),
+        pytest.param(
+            lambda t: t.group_by("id").aggregate(count=t.count()), id="group_by"
+        ),
+        pytest.param(_window_expr, id="window"),
+        pytest.param(lambda t: t.order_by("id"), id="order_by"),
+        pytest.param(lambda t: t.limit(5), id="limit"),
+    ],
+)
+def test_backend_to_pyarrow_databoost_ineligible_sql(make_expr):
+    """SQL that is not root-partitionable uses the default snapshot path."""
+    fields = [_field("id", TypeCode.INT64)]
+    backend, snapshots, _ = _databoost_backend(fields, [[[1]]])
+    table = ibis.table([("id", "int64")], name="dvt_core_types")
+
+    backend.to_pyarrow_batches(make_expr(table)).read_all()
+
+    backend.database_name.batch_snapshot.assert_not_called()
+    assert len(snapshots) == 1
+
+
+def test_backend_to_pyarrow_databoost_disabled():
+    fields = [_field("id", TypeCode.INT64)]
+    backend, snapshots, _ = _databoost_backend(fields, [[[1]]], use_databoost=False)
+    table = ibis.table([("id", "int64")], name="dvt_core_types")
+
+    backend.to_pyarrow(table)
+
+    backend.database_name.batch_snapshot.assert_not_called()
+    assert len(snapshots) == 1
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT t0.id, TO_HEX(SHA256(t0.name)) AS hash__all FROM t t0", True),
+        ("SELECT t0.id FROM t t0 WHERE t0.id IN (1, 2)", True),
+        ("SELECT count(*) AS count FROM t", False),
+        ("SELECT id, SUM(x) FROM t GROUP BY id", False),
+        ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM t", False),
+        ("SELECT id FROM t ORDER BY id", False),
+        ("SELECT id FROM t LIMIT 10", False),
+        ("SELECT DISTINCT id FROM t", False),
+        ("SELECT id FROM t t0 TABLESAMPLE RESERVOIR (5 ROWS)", False),
+    ],
+)
+def test_is_databoost_eligible_sql(sql, expected):
+    from third_party.ibis.ibis_cloud_spanner import _is_databoost_eligible_sql
+
+    assert _is_databoost_eligible_sql(sql) is expected
+
+
+def test_backend_execute_databoost_reuses_connected_database():
+    """execute() uses the connected Database's batch snapshot, not a new Database."""
+    fields = [_field("id", TypeCode.INT64)]
+    backend, snapshots, _ = _databoost_backend(fields, [])
+    table = ibis.table([("id", "int64")], name="dvt_core_types")
+
+    with mock.patch(
+        "third_party.ibis.ibis_cloud_spanner.pandas_df.to_pandas_databoost"
+    ) as to_pandas_databoost:
+        backend.execute(table)
+
+    backend.instance.database.assert_not_called()
+    assert to_pandas_databoost.call_args.args[0] is backend.database_name
+    assert snapshots == []

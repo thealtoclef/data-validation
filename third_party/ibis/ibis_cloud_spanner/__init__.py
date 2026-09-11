@@ -74,6 +74,30 @@ SPANNER_LIST_BASE_TABLES_QUERY = (
     " ORDER BY table_name"
 )
 
+# Data Boost only runs root-partitionable queries: the root of the plan must be a distributed
+# union. These SQL shapes put an operator above the distributed union so they are never sent
+# to Data Boost, they use the default snapshot path instead:
+#   - GROUP BY and aggregate functions (column validation).
+#   - Window functions, e.g. the ROW_NUMBER() OVER (ORDER BY ...) query from generate-partitions.
+#   - ORDER BY, LIMIT, DISTINCT and TABLESAMPLE. The Spanner compiler renders limit() as
+#     TABLESAMPLE RESERVOIR (n ROWS), e.g. the random-row primary key query, which would sample
+#     n rows per partition rather than n rows in total.
+# Any ORDER BY makes the SQL ineligible, not only a root-level one. DVT row validation SQL has no
+# ORDER BY (the PyArrow combiner joins source and target on the primary keys, so row order is
+# not needed), so ordinary row validation scans stay eligible. This errs on the side of the
+# default path, a false match only means Data Boost is not used.
+_DATABOOST_INELIGIBLE_SQL_RE = re.compile(
+    r"\bgroup\s+by\b|\border\s+by\b|\bover\s*\(|\blimit\b|\bdistinct\b|\btablesample\b"
+    r"|\b(count|sum|avg|min|max|bit_xor|stddev|var_samp|var_pop|"
+    r"approx_count_distinct)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _is_databoost_eligible_sql(sql: str) -> bool:
+    """Return True if compiled SQL may be run as a Data Boost partitioned query."""
+    return not _DATABOOST_INELIGIBLE_SQL_RE.search(sql)
+
 
 class Backend(BaseSQLBackend):
     name = "spanner"
@@ -86,6 +110,7 @@ class Backend(BaseSQLBackend):
         project_id: str = None,
         credentials=None,
         api_endpoint: str = None,
+        use_databoost: bool = False,
     ) -> None:
 
         options = None
@@ -101,6 +126,12 @@ class Backend(BaseSQLBackend):
             self.data_instance,
             self.dataset,
         ) = parse_instance_and_dataset(instance_id, database_id)
+        # When True, eligible SQL (see _is_databoost_eligible_sql) runs through Spanner
+        # Data Boost as a partitioned query. Requires spanner.databases.useDataBoost IAM.
+        # Coerce string forms ("false","0","no"...) from CLI/YAML to real bool.
+        if isinstance(use_databoost, str):
+            use_databoost = use_databoost.strip().lower() in ("true", "1", "yes", "on")
+        self.use_databoost = bool(use_databoost)
         self._check_database_dialect()
 
     def _check_database_dialect(self) -> None:
@@ -267,12 +298,44 @@ class Backend(BaseSQLBackend):
         self._log(sql)
 
         self._register_in_memory_tables(expr)
-        db = self.instance.database(self.dataset_id)
 
-        with db.snapshot() as snapshot:
-            result = pandas_df.to_pandas(snapshot, sql, query_parameters=None)
+        if self._use_databoost_for(sql):
+            return pandas_df.to_pandas_databoost(
+                self.database_name, sql, query_parameters=None
+            )
+        with self.database_name.snapshot() as snapshot:
+            return pandas_df.to_pandas(snapshot, sql, query_parameters=None)
 
-        return result
+    def _use_databoost_for(self, sql: str) -> bool:
+        """Return True if sql must run through Data Boost.
+
+        No fallback: when this returns True, Data Boost errors (e.g. missing IAM) propagate.
+        """
+        return getattr(self, "use_databoost", False) and _is_databoost_eligible_sql(sql)
+
+    def _databoost_record_batches(self, sql: str, chunk_size: int):
+        """Run sql as a Data Boost partitioned query and return (schema, batches).
+
+        The schema is None if no partition returned field metadata.
+        """
+        # Reuse the Database created at connect time, see to_pyarrow_batches().
+        batch_snapshot = self.database_name.batch_snapshot()
+        try:
+            schema = None
+            batches = []
+            for partition in batch_snapshot.generate_query_batches(
+                sql, data_boost_enabled=True
+            ):
+                partition_schema, partition_batches = record_batches_from_result(
+                    batch_snapshot.process(partition), chunk_size=chunk_size
+                )
+                # Every partition has the same fields, empty ones may have no metadata.
+                if schema is None:
+                    schema = partition_schema
+                batches.extend(partition_batches)
+        finally:
+            batch_snapshot.close()
+        return schema, batches
 
     def to_pyarrow_batches(
         self,
@@ -299,23 +362,28 @@ class Backend(BaseSQLBackend):
 
         self._register_in_memory_tables(expr)
 
-        # Reuse the Database created at connect time. Database objects own a session pool and
-        # a multiplexed session (with a maintenance thread), creating one per query leaks both.
-        with self.database_name.snapshot() as snapshot:
-            schema, batches = record_batches_from_result(
-                snapshot.execute_sql(sql), chunk_size=chunk_size
-            )
+        if self._use_databoost_for(sql):
+            schema, batches = self._databoost_record_batches(sql, chunk_size)
+        else:
+            # Reuse the Database created at connect time. Database objects own a session pool
+            # and a multiplexed session (with a maintenance thread), creating one per query
+            # leaks both.
+            with self.database_name.snapshot() as snapshot:
+                schema, batches = record_batches_from_result(
+                    snapshot.execute_sql(sql), chunk_size=chunk_size
+                )
 
         if schema is None:
             schema = table_expr.schema().to_pyarrow()
         return pa.ipc.RecordBatchReader.from_batches(schema, batches)
 
     def _execute(self, stmt, results=True, query_parameters=None):
-        db = self.instance.database(self.dataset_id)
-
-        with db.snapshot() as snapshot:
-            data_qry = pandas_df.to_pandas(snapshot, stmt, query_parameters)
-        return data_qry
+        if self._use_databoost_for(stmt):
+            return pandas_df.to_pandas_databoost(
+                self.database_name, stmt, query_parameters
+            )
+        with self.database_name.snapshot() as snapshot:
+            return pandas_df.to_pandas(snapshot, stmt, query_parameters)
 
     def raw_sql(self, query: str, results=False, params=None):
         db = self.instance.database(self.dataset_id)
