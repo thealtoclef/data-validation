@@ -389,3 +389,7 @@ def test_get_mssql_data_client_connection_failure(mock_create_engine, mock_liste
         match=r'Connection Type "MSSQL" could not connect: Login timeout expired',
     ):
         clients.get_data_client(MSSQL_CONN_CONFIG, verify_connection=True)
+
+
+def test_doris_connection_reuses_mysql_client():
+    assert clients.CLIENT_LOOKUP[consts.SOURCE_TYPE_DORIS] is clients.ibis.mysql.connect
