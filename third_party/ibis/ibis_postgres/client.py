@@ -70,6 +70,16 @@ def do_connect(
     self._temp_views: set[str] = set()
 
 
+def _description_table_source(column) -> Tuple:
+    """Return (table_oid, table_column) for a cursor.description entry.
+
+    psycopg2 Column objects carry the source table OID and column number. pg8000 (used by
+    Cloud SQL) returns plain DB-API 7-tuples without them, so None is returned and the
+    caller falls back to the result's type OID.
+    """
+    return getattr(column, "table_oid", None), getattr(column, "table_column", None)
+
+
 def _metadata(self, query: str) -> sch.Schema:
     # This function is called when ibis has to figure out the datatypes of columns in a custom query validation OR
     # when ibis encounters a column with a datatype not supported in https://ibis-project.org/reference/datatypes
@@ -79,12 +89,14 @@ def _metadata(self, query: str) -> sch.Schema:
         cur = con.exec_driver_sql(f"SELECT * FROM {query} t0 LIMIT 0")
         # Table OID below is cast to bigint because OID is based on
         # an unsigned integer which can overflow integer data type.
-        qry_cols = [
-            f"('{column.name}'::text, {column.type_code},"
-            + f"{column.table_oid if column.table_oid else 'NULL'}::bigint,"
-            + f"{column.table_column if column.table_column else 'NULL'}::int, {idx})"
-            for idx, column in enumerate(cur.cursor.description)
-        ]
+        qry_cols = []
+        for idx, column in enumerate(cur.cursor.description):
+            table_oid, table_column = _description_table_source(column)
+            qry_cols.append(
+                f"('{column[0]}'::text, {column[1]},"
+                + f"{table_oid if table_oid else 'NULL'}::bigint,"
+                + f"{table_column if table_column else 'NULL'}::int, {idx})"
+            )
         type_info = con.exec_driver_sql(
             f"""SELECT name, CASE WHEN t0.attrelid is NULL
                                 THEN format_type(t0.type_code, NULL)
@@ -166,16 +178,28 @@ def _raw_column_metadata(
 
     with self.begin() as con:
         cur = con.exec_driver_sql(f"SELECT * FROM {source} t0 LIMIT 0")
-        qry_cols = [
-            f"('{column.name}'::text,"
-            + f"{column.type_code},"
-            + f"{column.display_size if column.display_size else 'NULL'}::int,"
-            + f"{column.internal_size if column.internal_size else 'NULL'}::int,"
-            + f"{column.precision if column.precision else 'NULL'}::int,"
-            + f"{column.scale if column.scale is not None else 'NULL'}::int,"
-            + f"{column.null_ok if column.null_ok else 'NULL'}::int, {idx})"
-            for idx, column in enumerate(cur.cursor.description)
-        ]
+        qry_cols = []
+        for idx, column in enumerate(cur.cursor.description):
+            # Unpacked rather than read by attribute because pg8000 (Cloud SQL) returns plain
+            # DB-API 7-tuples, psycopg2's Column objects unpack the same way.
+            (
+                name,
+                type_code,
+                display_size,
+                internal_size,
+                precision,
+                scale,
+                null_ok,
+            ) = tuple(column)[:7]
+            qry_cols.append(
+                f"('{name}'::text,"
+                + f"{type_code},"
+                + f"{display_size if display_size else 'NULL'}::int,"
+                + f"{internal_size if internal_size else 'NULL'}::int,"
+                + f"{precision if precision else 'NULL'}::int,"
+                + f"{scale if scale is not None else 'NULL'}::int,"
+                + f"{null_ok if null_ok else 'NULL'}::int, {idx})"
+            )
         sql = f"""SELECT name, format_type(t0.type_code, NULL) AS data_type
                 ,    display_size, internal_size, precision, scale, null_ok
                 FROM UNNEST(array[{','.join(qry_cols)}])

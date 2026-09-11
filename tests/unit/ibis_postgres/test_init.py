@@ -14,20 +14,21 @@
 
 from unittest import mock
 
+from psycopg2.extensions import Column
 import pytest
 
 
-class PgColumn:
-    def __init__(
-        self, name, type_code, display_size, internal_size, precision, scale, null_ok
-    ):
-        self.name = name
-        self.type_code = type_code
-        self.display_size = display_size
-        self.internal_size = internal_size
-        self.precision = precision
-        self.scale = scale
-        self.null_ok = null_ok
+def PgColumn(name, type_code, display_size, internal_size, precision, scale, null_ok):
+    """A psycopg2 cursor.description entry."""
+    return Column(
+        name=name,
+        type_code=type_code,
+        display_size=display_size,
+        internal_size=internal_size,
+        precision=precision,
+        scale=scale,
+        null_ok=null_ok,
+    )
 
 
 DVT_CORE_TYPES_CURS = (
@@ -139,3 +140,52 @@ def test_metadata_table_name(mock_begin, module_under_test):
     list(backend._metadata('"MySchema"."MyTable"'))
     executed_sql = [_.args[0] for _ in mock_execute.call_args_list if _.args]
     assert executed_sql[0] == 'SELECT * FROM "MySchema"."MyTable" t0 LIMIT 0'
+
+
+# pg8000 (used by Cloud SQL) returns plain DB-API 7-tuples with no source table details.
+PG8000_DESCRIPTION = [
+    ("id", 23, None, None, None, None, None),
+    ("col_dec_10_2", 1700, None, None, None, None, None),
+]
+
+
+def _executed_sql(mock_execute):
+    return [_.args[0] for _ in mock_execute.call_args_list if _.args]
+
+
+@mock.patch("third_party.ibis.ibis_postgres.client.PostgresBackend.begin")
+def test_raw_column_metadata_pg8000_description(mock_begin, module_under_test):
+    mock_execute = mock_begin().__enter__().exec_driver_sql
+    mock_execute().cursor.description = PG8000_DESCRIPTION
+    backend = module_under_test.PostgresBackend()
+    list(backend.raw_column_metadata(database="s", table="t"))
+    type_sql = _executed_sql(mock_execute)[-1]
+    assert "('id'::text,23,NULL::int,NULL::int,NULL::int,NULL::int,NULL::int, 0)" in (
+        type_sql
+    )
+    assert "('col_dec_10_2'::text,1700," in type_sql
+
+
+@mock.patch("third_party.ibis.ibis_postgres.client.PostgresBackend.begin")
+def test_metadata_pg8000_description(mock_begin, module_under_test):
+    """Without a source table OID the type comes from the result's type OID."""
+    mock_execute = mock_begin().__enter__().exec_driver_sql
+    mock_execute().cursor.description = PG8000_DESCRIPTION
+    backend = module_under_test.PostgresBackend()
+    list(backend._metadata("t"))
+    type_sql = _executed_sql(mock_execute)[-1]
+    assert "('id'::text, 23,NULL::bigint,NULL::int, 0)" in type_sql
+    assert "('col_dec_10_2'::text, 1700,NULL::bigint,NULL::int, 1)" in type_sql
+
+
+@mock.patch("third_party.ibis.ibis_postgres.client.PostgresBackend.begin")
+def test_metadata_psycopg2_description(mock_begin, module_under_test):
+    """psycopg2 descriptions keep using the source table OID and column number."""
+    mock_execute = mock_begin().__enter__().exec_driver_sql
+    mock_execute().cursor.description = [
+        Column(name="col_dec_10_2", type_code=1700, table_oid=16384, table_column=3)
+    ]
+    backend = module_under_test.PostgresBackend()
+    list(backend._metadata("t"))
+    type_sql = _executed_sql(mock_execute)[-1]
+    assert "('col_dec_10_2'::text, 1700,16384::bigint,3::int, 0)" in type_sql

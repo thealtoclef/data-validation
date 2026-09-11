@@ -45,6 +45,8 @@ dependencies = [
     "PyYAML>=6.0.2",
     "SQLAlchemy>=2.0.49,<2.1.0",  # <2.1.0 needed for snowflake-sqlalchemy
     "tabulate>=0.9.0",
+    "cloud-sql-python-connector>=1.16.0",
+    "pg8000>=1.31.0",
 ]
 
 extras_require = {
