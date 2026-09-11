@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from yaml import Dumper, dump
 from typing import List
 from data_validation import (
+    chunk_hash_validation,
     cli_tools,
     clients,
     consts,
@@ -253,6 +254,32 @@ def build_config_from_args(args: "Namespace", config_manager: ConfigManager):
             )
         config_manager.append_allow_list(args.allow_list, args.allow_list_file)
 
+    # Append CHUNK_HASH_VALIDATION configs (pushdown diff)
+    if config_manager.validation_type == consts.CHUNK_HASH_VALIDATION:
+        primary_keys = cli_tools.get_arg_list(args.primary_keys)
+        if not primary_keys:
+            primary_keys = config_manager.auto_list_primary_keys()
+        if not primary_keys:
+            raise ValueError(
+                "No primary keys were provided and neither the source or target tables have usable primary keys. Please include --primary-keys argument"
+            )
+        config_manager.append_chunk_hash_settings(
+            primary_keys=_chunk_hash_key_configs(config_manager, primary_keys),
+            comparison_columns=(
+                cli_tools.get_arg_list(args.comparison_columns)
+                if args.comparison_columns
+                else []
+            ),
+            bisection_factor=args.bisection_factor,
+            num_buckets=args.num_buckets,
+            bisection_threshold=args.bisection_threshold,
+            max_depth=args.max_depth,
+            max_diff_rows=args.max_diff_rows,
+            emit_diff_file=args.emit_diff_file,
+            max_parallelism=args.max_parallelism,
+            pin_snapshot=args.pin_snapshot,
+        )
+
     # Append configs specific to CUSTOM_QUERY (i.e. query strings or strings from files)
     if config_manager.validation_type == consts.CUSTOM_QUERY:
         config_manager.append_custom_query_type(args.custom_query_type)
@@ -323,6 +350,52 @@ def build_config_from_args(args: "Namespace", config_manager: ConfigManager):
     return config_manager
 
 
+def _chunk_hash_key_configs(config_manager: ConfigManager, primary_keys: list) -> list:
+    """Primary key column configs, DVT's stored shape, for ChunkHash.
+
+    build_column_configs needs a ValidationBuilder, which ChunkHash does not
+    use, so names are matched case-insensitively against the raw tables.
+    """
+    source = {c.casefold(): c for c in config_manager.get_source_ibis_table().columns}
+    target = {c.casefold(): c for c in config_manager.get_target_ibis_table().columns}
+    configs = []
+    for key in primary_keys:
+        folded = key.casefold()
+        if folded not in source:
+            raise ValueError(f"Column DNE in source: {key}")
+        if folded not in target:
+            raise ValueError(f"Column DNE in target: {key}")
+        configs.append(
+            {
+                consts.CONFIG_SOURCE_COLUMN: source[folded],
+                consts.CONFIG_TARGET_COLUMN: target[folded],
+                consts.CONFIG_FIELD_ALIAS: folded,
+                consts.CONFIG_CAST: None,
+            }
+        )
+    return configs
+
+
+def _check_chunk_hash_diff_paths(config_managers):
+    """Reject multi-table ChunkHash runs that would share one diff file."""
+    seen = {}
+    for config_manager in config_managers:
+        if config_manager.validation_type != consts.CHUNK_HASH_VALIDATION:
+            continue
+        path = chunk_hash_validation.resolve_diff_path(
+            config_manager.chunk_hash_settings.get("emit_diff_file"),
+            config_manager.full_source_table or "",
+        )
+        if not path:
+            continue
+        if path in seen:
+            raise exceptions.BuildConfigException(
+                f"Tables {seen[path]} and {config_manager.full_source_table} would "
+                f"both write the diff file {path}; put {{table}} in --emit-diff-file."
+            )
+        seen[path] = config_manager.full_source_table
+
+
 def build_config_managers_from_args(
     args: "Namespace", validate_cmd: str = None
 ) -> List[ConfigManager]:
@@ -352,6 +425,7 @@ def build_config_managers_from_args(
                 ) from e
             # Append ConfigManager object to configs list
             configs.append(config_manager)
+        _check_chunk_hash_diff_paths(configs)
         return configs
 
     return util.timed_call("Build config", _build_configs)
@@ -557,7 +631,7 @@ def run_validation_configs(args):
 
 def validate(args):
     """Run commands related to data validation."""
-    if args.validate_cmd in ["column", "row", "schema", "custom-query"]:
+    if args.validate_cmd in ["column", "row", "schema", "custom-query", "chunk-hash"]:
         run(args)
     else:
         raise ValueError(f"Validation Argument '{args.validate_cmd}' is not supported")

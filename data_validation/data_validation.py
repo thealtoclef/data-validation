@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import json
 import logging
 import warnings
@@ -22,7 +23,14 @@ from typing import TYPE_CHECKING
 import ibis
 import pandas
 
-from data_validation import combiner, consts, metadata, util
+from data_validation import (
+    chunk_hash_validation,
+    combiner,
+    consts,
+    metadata,
+    exceptions,
+    util,
+)
 from data_validation.config_manager import ConfigManager
 from data_validation.query_builder.query_builder import FilterField
 from data_validation.query_builder.random_row_builder import RandomRowBuilder
@@ -39,6 +47,107 @@ if TYPE_CHECKING:
 
     data_validator = DataValidation(builder, source_config, target_config, result_handler=None, verbose=False)
 """
+
+
+def _chunk_hash_filter_sql(filters, filter_key):
+    """Join compatible configured predicates for one ChunkHash query side."""
+    if any(
+        filter_config[consts.CONFIG_TYPE] != consts.FILTER_TYPE_CUSTOM
+        for filter_config in filters
+    ):
+        raise exceptions.ValidationException(
+            "ChunkHash supports only custom SQL filters."
+        )
+    return (
+        " AND ".join(
+            "({})".format(filter_config[filter_key]) for filter_config in filters
+        )
+        or None
+    )
+
+
+def _chunk_hash_columns(primary_keys, comparison_columns, source_schema, target_schema):
+    """Resolve ChunkHash key/comparison columns on both sides, with types.
+
+    Column names are matched case-insensitively (the DVT convention) and
+    returned in each side's own spelling. When comparison_columns is empty
+    every source column present on the target is compared, except keys and
+    columns of types that cannot be rendered identically across engines
+    (floating point, JSON, arrays...), which are skipped with a warning.
+    Explicitly requested columns of such types fail in preflight instead.
+    """
+    source_names = {name.casefold(): name for name in source_schema.names}
+    target_names = {name.casefold(): name for name in target_schema.names}
+
+    def _pair(name):
+        folded = name.casefold()
+        if folded not in source_names:
+            raise exceptions.ValidationException(
+                f"ChunkHash column {name} does not exist in the source table"
+            )
+        if folded not in target_names:
+            raise exceptions.ValidationException(
+                f"ChunkHash column {name} does not exist in the target table"
+            )
+        return source_names[folded], target_names[folded]
+
+    key_names = [
+        (
+            key[consts.CONFIG_SOURCE_COLUMN]
+            if isinstance(key, dict)
+            else key  # configs written before keys were column configs
+        )
+        for key in primary_keys
+    ]
+    key_pairs = [_pair(name) for name in key_names]
+    key_folded = {name.casefold() for name in key_names}
+
+    if comparison_columns:
+        column_pairs = [_pair(name) for name in comparison_columns]
+    else:
+        column_pairs, skipped = [], []
+        for name in source_schema.names:
+            folded = name.casefold()
+            if folded in key_folded:
+                continue
+            if folded not in target_names:
+                skipped.append(f"{name} (not in target)")
+                continue
+            categories = {
+                chunk_hash_validation.type_category(source_schema[name]),
+                chunk_hash_validation.type_category(
+                    target_schema[target_names[folded]]
+                ),
+            }
+            if not categories <= chunk_hash_validation.HASHABLE_TYPES:
+                skipped.append(f"{name} ({'/'.join(sorted(categories))})")
+                continue
+            column_pairs.append((name, target_names[folded]))
+        if skipped:
+            logging.warning(
+                "ChunkHash default comparison columns skip: %s", ", ".join(skipped)
+            )
+        logging.info(
+            "ChunkHash comparison columns (defaulted): %s",
+            [source for source, _ in column_pairs],
+        )
+
+    source_types, target_types = {}, {}
+    for source, target in key_pairs + column_pairs:
+        source_types[source], target_types[target] = (
+            chunk_hash_validation.reconcile_categories(
+                chunk_hash_validation.type_category(source_schema[source]),
+                chunk_hash_validation.type_category(target_schema[target]),
+            )
+        )
+    return {
+        "source_keys": [source for source, _ in key_pairs],
+        "target_keys": [target for _, target in key_pairs],
+        "source_columns": [source for source, _ in column_pairs],
+        "target_columns": [target for _, target in column_pairs],
+        "source_types": source_types,
+        "target_types": target_types,
+    }
 
 
 class DataValidation(object):
@@ -84,10 +193,13 @@ class DataValidation(object):
         # Use a generated uuid for the run_id if None was supplied via config
         self.run_metadata.run_id = self.config_manager.run_id or str(uuid.uuid4())
 
-        # Initialize Validation Builder if None was supplied
-        self.validation_builder = validation_builder or ValidationBuilder(
-            self.config_manager
-        )
+        # Initialize Validation Builder if None was supplied. Not needed for
+        # ChunkHash validation, which builds its own pushdown queries.
+        self.validation_builder = validation_builder
+        if self.validation_builder is None and (
+            self.config_manager.validation_type != consts.CHUNK_HASH_VALIDATION
+        ):
+            self.validation_builder = ValidationBuilder(self.config_manager)
 
         self.schema_validator = schema_validator or SchemaValidation(
             self.config_manager, run_metadata=self.run_metadata, verbose=self.verbose
@@ -121,6 +233,11 @@ class DataValidation(object):
             """Perform only schema validation"""
             result_df = util.timed_call(
                 "Schema validation", self.schema_validator.execute
+            )
+        elif self.config_manager.validation_type == consts.CHUNK_HASH_VALIDATION:
+            """Perform chunk-hash pushdown diff validation"""
+            result_df = util.timed_call(
+                "ChunkHash validation", self._execute_chunk_hash_validation
             )
         else:
             result_df = self._execute_validation(self.validation_builder)
@@ -161,6 +278,93 @@ class DataValidation(object):
                 for key_value in values
             ]
         return list(values)
+
+    def _execute_chunk_hash_validation(self):
+        """Run the chunk-hash pushdown diff and return the result DataFrame."""
+        config_manager = self.config_manager
+        settings = config_manager.chunk_hash_settings
+        if not config_manager.primary_keys:
+            raise exceptions.ValidationException(
+                "Primary keys are required for ChunkHash validation"
+            )
+
+        source_client = config_manager.source_client
+        target_client = config_manager.target_client
+
+        def _table_ref(client, schema, table):
+            # Schema-less engines (Spanner) address tables by name only; the
+            # schema may have been auto-inherited from the other side by the
+            # tables-list parser and must be dropped.
+            if getattr(client, "name", "") == "spanner":
+                return table
+            return f"{schema}.{table}" if schema else table
+
+        source_table = _table_ref(
+            source_client, config_manager.source_schema, config_manager.source_table
+        )
+        target_table = _table_ref(
+            target_client, config_manager.target_schema, config_manager.target_table
+        )
+
+        columns = _chunk_hash_columns(
+            config_manager.primary_keys,
+            settings.get("comparison_columns") or [],
+            config_manager.get_source_ibis_table().schema(),
+            config_manager.get_target_ibis_table().schema(),
+        )
+        chunk_config = chunk_hash_validation.ChunkHashConfig(
+            primary_keys=columns["source_keys"],
+            comparison_columns=columns["source_columns"],
+            target_primary_keys=columns["target_keys"],
+            target_comparison_columns=columns["target_columns"],
+            source_types=columns["source_types"],
+            target_types=columns["target_types"],
+            bisection_factor=settings.get("bisection_factor", 32),
+            num_buckets=settings.get("num_buckets", 16),
+            bisection_threshold=settings.get("bisection_threshold", 16000),
+            max_depth=settings.get("max_depth", 8),
+            max_diff_rows=settings.get("max_diff_rows"),
+            max_parallelism=settings.get("max_parallelism", 4),
+        )
+        filters = self.config_manager.filters
+        source_filter_sql = _chunk_hash_filter_sql(filters, consts.CONFIG_FILTER_SOURCE)
+        target_filter_sql = _chunk_hash_filter_sql(filters, consts.CONFIG_FILTER_TARGET)
+
+        snapshot_time = None
+        if settings.get("pin_snapshot"):
+            # A moment already committed on every server clock.
+            snapshot_time = datetime.datetime.now(
+                datetime.timezone.utc
+            ) - datetime.timedelta(seconds=1)
+
+        def _run(diff_file):
+            return chunk_hash_validation.run_chunk_hash_validation(
+                source_client,
+                target_client,
+                chunk_config,
+                self.run_metadata.run_id,
+                source_table,
+                target_table,
+                labels=self.run_metadata.labels,
+                source_filter_sql=source_filter_sql,
+                target_filter_sql=target_filter_sql,
+                source_executor=chunk_hash_validation.client_dataframe_executor(
+                    source_client, read_timestamp=snapshot_time
+                ),
+                target_executor=chunk_hash_validation.client_dataframe_executor(
+                    target_client, read_timestamp=snapshot_time
+                ),
+                diff_file=diff_file,
+                snapshot_time=snapshot_time,
+            )
+
+        emit_path = chunk_hash_validation.resolve_diff_path(
+            settings.get("emit_diff_file"), config_manager.full_source_table or ""
+        )
+        if not emit_path:
+            return _run(None)
+        with chunk_hash_validation.DiffFileWriter(emit_path) as diff_file:
+            return _run(diff_file)
 
     def _add_random_row_filter(self):
         """Add random row filters to the validation builder."""

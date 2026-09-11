@@ -96,10 +96,6 @@ CONNECTION_SOURCE_FIELDS = {
             '(Optional) GCP BigQuery API endpoint (e.g. "https://bigquery-mypsc.p.googleapis.com")',
         ],
         [
-            "use_databoost",
-            "(Optional) Run plain row scans (row validation) through Data Boost; aggregate, window, ORDER BY and limited queries (column validation, generate-partitions, random rows) use the default path; no fallback on error; needs spanner.databases.useDataBoost IAM",
-        ],
-        [
             "storage_api_endpoint",
             '(Optional) GCP BigQuery Storage API endpoint (e.g. "https://bigquerystorage-mypsc.p.googleapis.com")',
         ],
@@ -139,22 +135,6 @@ CONNECTION_SOURCE_FIELDS = {
         ["password", "Password for supplied user"],
         ["database", "Database to connect to (default master)"],
     ],
-    consts.SOURCE_TYPE_CLOUDSQL_POSTGRES: [
-        ["instance_connection_name", "Cloud SQL instance connection name (project:region:instance)"],
-        ["database", "Database to connect to"],
-        ["user", "Database user (or IAM principal email when enable_iam_auth=true)"],
-        ["password", "Password for supplied user (omit for IAM auth)"],
-        ["ip_type", "IP type: public, private, or psc (default public)"],
-        ["enable_iam_auth", "Use IAM database authentication (default False)"],
-    ],
-    consts.SOURCE_TYPE_CLOUDSQL_MYSQL: [
-        ["instance_connection_name", "Cloud SQL instance connection name (project:region:instance)"],
-        ["database", "Database to connect to"],
-        ["user", "Database user (or IAM principal email when enable_iam_auth=true)"],
-        ["password", "Password for supplied user (omit for IAM auth)"],
-        ["ip_type", "IP type: public, private, or psc (default public)"],
-        ["enable_iam_auth", "Use IAM database authentication (default False)"],
-    ],
     consts.SOURCE_TYPE_DORIS: [
         ["host", "Doris host (default localhost)"],
         ["port", "Doris MySQL protocol port (default 9030)"],
@@ -193,6 +173,10 @@ CONNECTION_SOURCE_FIELDS = {
         [
             "api_endpoint",
             '(Optional) GCP Spanner API endpoint (e.g. "https://spanner-mypsc.p.googleapis.com")',
+        ],
+        [
+            "use_databoost",
+            "(Optional) Run plain row scans (row validation) through Data Boost; aggregate, window, ORDER BY and limited queries (column validation, generate-partitions, random rows) use the default path; no fallback on error; needs spanner.databases.useDataBoost IAM",
         ],
     ],
     consts.SOURCE_TYPE_SYBASE: [
@@ -258,11 +242,37 @@ CONNECTION_SOURCE_FIELDS = {
         ["driver", "Driver link in Db2 to connect to (default ibm_db_sa)"],
         ["connect_args", "(Optional) Additional connection argument mapping"],
     ],
+    consts.SOURCE_TYPE_CLOUDSQL_POSTGRES: [
+        [
+            "instance_connection_name",
+            "Cloud SQL instance connection name (project:region:instance)",
+        ],
+        ["database", "Database to connect to"],
+        ["user", "Database user (or IAM principal email when enable_iam_auth=true)"],
+        ["password", "Password for supplied user (omit for IAM auth)"],
+        ["ip_type", "IP type: public, private, or psc (default public)"],
+        ["enable_iam_auth", "Use IAM database authentication (default False)"],
+    ],
+    consts.SOURCE_TYPE_CLOUDSQL_MYSQL: [
+        [
+            "instance_connection_name",
+            "Cloud SQL instance connection name (project:region:instance)",
+        ],
+        ["database", "Database to connect to"],
+        ["user", "Database user (or IAM principal email when enable_iam_auth=true)"],
+        ["password", "Password for supplied user (omit for IAM auth)"],
+        ["ip_type", "IP type: public, private, or psc (default public)"],
+        ["enable_iam_auth", "Use IAM database authentication (default False)"],
+    ],
 }
 
 VALIDATE_HELP_TEXT = "Run a validation and optionally store to config"
 VALIDATE_COLUMN_HELP_TEXT = "Run a column validation"
 VALIDATE_ROW_HELP_TEXT = "Run a row validation"
+VALIDATE_CHUNK_HASH_HELP_TEXT = (
+    "Run a chunk-hash validation (pushdown table diff: checksum bisection "
+    "with all heavy compute inside the databases)"
+)
 VALIDATE_SCHEMA_HELP_TEXT = "Run a schema validation"
 VALIDATE_CUSTOM_QUERY_HELP_TEXT = "Run a custom query validation"
 
@@ -673,6 +683,127 @@ def _configure_validate_parser(subparsers):
         "custom-query", help=VALIDATE_CUSTOM_QUERY_HELP_TEXT
     )
     _configure_custom_query_parser(custom_query_parser)
+
+    chunk_hash_parser = validate_subparsers.add_parser(
+        "chunk-hash", help=VALIDATE_CHUNK_HASH_HELP_TEXT
+    )
+    _configure_chunk_hash_parser(chunk_hash_parser)
+
+
+def _configure_chunk_hash_parser(chunk_hash_parser):
+    """Configure arguments to run chunk-hash (pushdown diff) validations."""
+
+    # Group optional arguments
+    optional_arguments = chunk_hash_parser.add_argument_group("optional arguments")
+    optional_arguments.add_argument(
+        "--comparison-columns",
+        "-cc",
+        help=(
+            "Comma separated list of columns hashed into the row checksum. "
+            "Default: all columns except the primary keys."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--bisection-factor",
+        type=_check_gt_one,
+        default=32,
+        help=(
+            "Number of key-range segments per bisection level; must be greater "
+            "than 1 (default 32)."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--num-buckets",
+        type=_check_positive,
+        default=16,
+        help="Intra-segment hash buckets for finer mismatch localization (default 16).",
+    )
+    optional_arguments.add_argument(
+        "--bisection-threshold",
+        type=_check_positive,
+        default=16000,
+        help=(
+            "Row count at which a mismatching segment stops bisecting and is "
+            "downloaded and diffed locally; also the download batch size "
+            "(default 16000)."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--max-depth",
+        type=_check_positive,
+        default=8,
+        help="Maximum bisection recursion depth (default 8).",
+    )
+    optional_arguments.add_argument(
+        "--max-diff-rows",
+        type=_check_positive,
+        default=None,
+        help=(
+            "Optional cap on rows downloaded for diffing, an upper bound on the "
+            "differences reported. Default: unlimited. When the cap trips no "
+            "more rows are downloaded, the validation fails, and the diff file "
+            "ends with a budget_exceeded trailer instead of complete."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--emit-diff-file",
+        default=None,
+        help=(
+            "Write every differing key to this JSONL file, one line per row: "
+            '{"table": ..., "class": "only_in_source|only_in_target|mismatch|'
+            'duplicate_in_source|duplicate_in_target", "key": {...}}. The last '
+            'line is {"class": "complete"} or {"class": "budget_exceeded"}. The '
+            "file is written as <path>.partial and renamed when the run finishes. "
+            "Use {table} in the path when validating several tables."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--max-parallelism",
+        type=_check_positive,
+        default=4,
+        help=(
+            "Worker threads for independent top-level queries and subranges "
+            "(default 4). Set to 1 to disable parallelism. With configs run "
+            "--concurrency N, up to N times this many queries run per database."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--pin-snapshot",
+        action="store_true",
+        default=False,
+        help=(
+            "Read Spanner and BigQuery sides at one timestamp taken at run start, "
+            "so writes during the run cannot appear as or hide differences. "
+            "The run must finish within the database's version retention "
+            "(Spanner default 1 hour). Other engines are not pinned."
+        ),
+    )
+    optional_arguments.add_argument(
+        "--filters",
+        "-filters",
+        type=get_filters,
+        default=[],
+        help="Filters in the format source_filter:target_filter",
+    )
+    optional_arguments.add_argument(
+        "--primary-keys",
+        "-pk",
+        help=(
+            "Comma separated list of primary key columns 'col_a,col_b'; key "
+            "ranges are cut on the first column. Default: the table's primary key."
+        ),
+    )
+
+    # Group required arguments
+    required_arguments = chunk_hash_parser.add_argument_group("required arguments")
+    required_arguments.add_argument(
+        "--tables-list",
+        "-tbls",
+        default=None,
+        required=True,
+        help="Comma separated tables list in the form 'schema.table=target_schema.target_table'",
+    )
+    _add_common_arguments(optional_arguments, required_arguments)
 
 
 def _configure_row_parser(
@@ -1725,6 +1856,10 @@ def get_pre_build_configs(args: "Namespace", validate_cmd: str) -> List[Dict]:
         config_type = consts.ROW_VALIDATION
     elif validate_cmd == "Custom-query":
         config_type = consts.CUSTOM_QUERY
+    elif validate_cmd in ("ChunkHash", "Chunk-hash"):
+        # "Chunk-hash" arises from args.validate_cmd.capitalize() on the CLI
+        # subcommand name; "ChunkHash" is passed explicitly by callers.
+        config_type = consts.CHUNK_HASH_VALIDATION
     else:
         raise ValueError(f"Unknown Validation Type: {validate_cmd}")
 

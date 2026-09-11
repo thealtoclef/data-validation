@@ -61,6 +61,11 @@ def run_validation(config_manager: ConfigManager, dry_run=False, verbose=False):
             )
 
             if dry_run:
+                if validator.validation_builder is None:
+                    raise exceptions.ValidationException(
+                        "--dry-run is not supported for ChunkHash validation; "
+                        "it builds SQL dynamically per bisection step."
+                    )
                 util.print_output(
                     json.dumps(
                         {
