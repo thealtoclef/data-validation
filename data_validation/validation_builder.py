@@ -242,6 +242,7 @@ class ValidationBuilder(object):
             primary_keys=self.config_manager.get_primary_keys_list(),
             num_random_rows=self.config_manager.get_random_row_batch_size(),
             threshold=self.config_manager.threshold,
+            abs_threshold=self.config_manager.abs_threshold,
         )
 
     def pop_grouped_fields(self):
@@ -396,6 +397,7 @@ class ValidationBuilder(object):
             primary_keys=self.config_manager.get_primary_keys_list(),
             num_random_rows=self.config_manager.get_random_row_batch_size(),
             threshold=self.config_manager.threshold,
+            abs_threshold=self.config_manager.abs_threshold,
         )
 
     def _get_calc_type(

@@ -1563,3 +1563,26 @@ def test_print_validations_in_dir_empty_gcs_prefix(mock_list_gcs):
     with pytest.raises(ValueError, match="No validation YAML files found"):
         cli_tools.print_validations_in_dir(config_dir="gs://my-bucket/typo-dir")
     mock_list_gcs.assert_called_once_with("gs://my-bucket/typo-dir/")
+
+
+@pytest.mark.parametrize("validate_cmd", ["column", "custom-query"])
+def test_abs_threshold_arg(validate_cmd):
+    """--abs-threshold parses on aggregate validations and leaves --threshold at 0."""
+    parser = cli_tools.configure_arg_parser()
+    argv = ["validate", validate_cmd]
+    if validate_cmd == "custom-query":
+        argv += ["column", "-sq", "select 1", "-tq", "select 1"]
+    else:
+        argv += ["-tbls", "a.b"]
+    args = parser.parse_args(argv + ["-sc", "a", "-tc", "b", "--abs-threshold", "7200"])
+    assert getattr(args, consts.CONFIG_ABS_THRESHOLD) == 7200.0
+    assert args.threshold == 0.0
+
+
+def test_abs_threshold_not_on_row_validation(capsys):
+    parser = cli_tools.configure_arg_parser()
+    argv = ["validate", "row", "-sc", "a", "-tc", "b", "-tbls", "a.b", "-pk", "id"]
+    argv += ["--hash", "*", "--abs-threshold", "1"]
+    with pytest.raises(SystemExit):
+        parser.parse_args(argv)
+    assert "unrecognized arguments: --abs-threshold" in capsys.readouterr().err

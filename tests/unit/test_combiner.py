@@ -4361,3 +4361,127 @@ def test_generate_report_captured_reports(
         .reindex(sorted(expected.columns), axis=1)
     )
     _assert_frame_equal(report, expected)
+
+
+def _abs_threshold_run_metadata(aggregation_type, abs_threshold):
+    return metadata.RunMetadata(
+        validations={
+            f"{aggregation_type}__col": metadata.ValidationMetadata(
+                source_table_name="test_source",
+                source_table_schema="source_dataset",
+                source_column_name="col",
+                target_table_name="test_target",
+                target_table_schema="target_dataset",
+                target_column_name="col",
+                validation_type="Column",
+                aggregation_type=aggregation_type,
+                primary_keys=[],
+                num_random_rows=None,
+                threshold=0.0,
+                abs_threshold=abs_threshold,
+            ),
+        },
+        start_time=datetime.datetime(1998, 9, 4, 7, 30, 1),
+        end_time=None,
+        labels=[],
+        run_id="test-run",
+    )
+
+
+@pytest.mark.parametrize(
+    ("aggregation_type", "source_value", "target_value", "arrow_type", "expected"),
+    (
+        # Timestamps compare in epoch seconds: 2h lag is within 7200, 2h+1s is not.
+        (
+            "max",
+            datetime.datetime(2026, 12, 11, 12, 0, 0),
+            datetime.datetime(2026, 12, 11, 10, 0, 0),
+            pyarrow.timestamp("us"),
+            consts.VALIDATION_STATUS_SUCCESS,
+        ),
+        (
+            "max",
+            datetime.datetime(2026, 12, 11, 12, 0, 1),
+            datetime.datetime(2026, 12, 11, 10, 0, 0),
+            pyarrow.timestamp("us"),
+            consts.VALIDATION_STATUS_FAIL,
+        ),
+        # Absolute mode is two-sided, like the percent threshold.
+        (
+            "max",
+            datetime.datetime(2026, 12, 11, 10, 0, 0),
+            datetime.datetime(2026, 12, 11, 12, 0, 1),
+            pyarrow.timestamp("us"),
+            consts.VALIDATION_STATUS_FAIL,
+        ),
+        # Dates are epoch seconds too: one day is 86400 seconds.
+        (
+            "max",
+            datetime.date(2026, 12, 11),
+            datetime.date(2026, 12, 10),
+            pyarrow.date32(),
+            consts.VALIDATION_STATUS_FAIL,
+        ),
+        # Integers: 7200 apart passes, 7201 apart fails, regardless of magnitude.
+        ("count", 10_000, 2_800, pyarrow.int64(), consts.VALIDATION_STATUS_SUCCESS),
+        ("count", 10_001, 2_800, pyarrow.int64(), consts.VALIDATION_STATUS_FAIL),
+    ),
+)
+def test_generate_report_abs_threshold(
+    module_under_test,
+    aggregation_type,
+    source_value,
+    target_value,
+    arrow_type,
+    expected,
+):
+    run_metadata = _abs_threshold_run_metadata(aggregation_type, 7200.0)
+    col = f"{aggregation_type}__col"
+    source = pyarrow.table({col: pyarrow.array([source_value], type=arrow_type)})
+    target = pyarrow.table({col: pyarrow.array([target_value], type=arrow_type)})
+
+    report = module_under_test.generate_report(run_metadata, source, target)
+
+    assert report.loc[0, consts.VALIDATION_STATUS] == expected
+    # No percent threshold applied, so the pct_threshold column is null.
+    assert pandas.isna(report.loc[0, consts.VALIDATION_PCT_THRESHOLD])
+
+
+def test_generate_report_abs_threshold_zero_is_exact(module_under_test):
+    run_metadata = _abs_threshold_run_metadata("sum", 0.0)
+    source = pyarrow.table({"sum__col": pyarrow.array([1.5], type=pyarrow.float64())})
+    target = pyarrow.table({"sum__col": pyarrow.array([1.5], type=pyarrow.float64())})
+    report = module_under_test.generate_report(run_metadata, source, target)
+    assert report.loc[0, consts.VALIDATION_STATUS] == consts.VALIDATION_STATUS_SUCCESS
+
+    target = pyarrow.table({"sum__col": pyarrow.array([1.6], type=pyarrow.float64())})
+    report = module_under_test.generate_report(run_metadata, source, target)
+    assert report.loc[0, consts.VALIDATION_STATUS] == consts.VALIDATION_STATUS_FAIL
+
+
+def test_generate_report_abs_threshold_zero_compares_exactly(module_under_test):
+    """abs_threshold=0 takes the same exact comparison path as threshold=0."""
+    run_metadata = _abs_threshold_run_metadata("sum", 0.0)
+    big = 2**62
+    source = pyarrow.table({"sum__col": pyarrow.array([big], type=pyarrow.int64())})
+    target = pyarrow.table({"sum__col": pyarrow.array([big + 1], type=pyarrow.int64())})
+    report = module_under_test.generate_report(run_metadata, source, target)
+    assert report.loc[0, consts.VALIDATION_STATUS] == consts.VALIDATION_STATUS_FAIL
+
+
+@pytest.mark.parametrize(
+    ("source_value", "target_value", "expected"),
+    (
+        (None, None, consts.VALIDATION_STATUS_SUCCESS),
+        (None, 5, consts.VALIDATION_STATUS_FAIL),
+        (5, None, consts.VALIDATION_STATUS_FAIL),
+    ),
+)
+def test_generate_report_abs_threshold_nulls(
+    module_under_test, source_value, target_value, expected
+):
+    run_metadata = _abs_threshold_run_metadata("max", 7200.0)
+    source = pyarrow.table({"max__col": pyarrow.array([source_value], pyarrow.int64())})
+    target = pyarrow.table({"max__col": pyarrow.array([target_value], pyarrow.int64())})
+    report = module_under_test.generate_report(run_metadata, source, target)
+    assert report.loc[0, consts.VALIDATION_STATUS] == expected

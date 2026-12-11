@@ -145,6 +145,11 @@ data-validation
                         JSON Config File Path to be used for storing validations only for application purposes.
   [--threshold or -th THRESHOLD]
                         Float value. Maximum pct_difference allowed for validation to be considered a success. Defaults to 0.0
+  [--abs-threshold or -ath ABS_THRESHOLD]
+                        Float value. Maximum absolute difference |target - source| allowed for validation to be
+                        considered a success, in the aggregate's own unit (seconds for date and timestamp
+                        aggregates, e.g. --max updated_at --abs-threshold 7200 allows a 2 hour lag).
+                        Cannot be combined with --threshold. pct_threshold is null in the results when set.
   [--labels or -l KEY1=VALUE1,KEY2=VALUE2]
                         Comma-separated key value pair labels for the run.
   [--format or -fmt FORMAT]

@@ -296,3 +296,6 @@ CALC_FIELD_UPPER = "upper"
 
 # Backends that do not support window functions.
 NO_WINDOW_FUNCTION_SUPPORT = [SOURCE_TYPE_SYBASE]
+
+# Fork: absolute aggregate tolerance for column validations (--abs-threshold).
+CONFIG_ABS_THRESHOLD = "abs_threshold"

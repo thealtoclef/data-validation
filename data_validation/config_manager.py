@@ -602,6 +602,7 @@ class ConfigManager(object):
         hash=None,
         run_id=None,
         verbose=False,
+        abs_threshold=None,
     ):
         if isinstance(filter_config, dict):
             filter_config = [filter_config]
@@ -634,6 +635,10 @@ class ConfigManager(object):
             consts.CONFIG_ROW_HASH: hash,
             consts.CONFIG_RUN_ID: run_id,
         }
+        if abs_threshold is not None:
+            config[consts.CONFIG_ABS_THRESHOLD] = abs_threshold
+            if threshold:
+                raise ValueError("--threshold and --abs-threshold cannot both be set")
 
         return ConfigManager(
             config,
@@ -1648,3 +1653,17 @@ class ConfigManager(object):
                     )
                     primary_keys = []
         return primary_keys or []
+
+    @property
+    def abs_threshold(self):
+        """Return the absolute difference threshold from Config, None when unset.
+
+        Mutually exclusive with threshold (percent difference).
+        """
+        abs_threshold = self._config.get(consts.CONFIG_ABS_THRESHOLD)
+        if abs_threshold is not None and self.threshold:
+            raise ValueError(
+                f"{consts.CONFIG_THRESHOLD} and {consts.CONFIG_ABS_THRESHOLD} "
+                "cannot both be set"
+            )
+        return abs_threshold

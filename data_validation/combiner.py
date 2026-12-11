@@ -292,6 +292,10 @@ def _compare_numeric_aggregate(
             consts.VALIDATION_STATUS_SUCCESS,
             consts.VALIDATION_STATUS_FAIL,
         )
+    if validation.abs_threshold is not None:
+        is_successful = _abs_threshold_status(
+            src_col, tgt_col, difference, validation.abs_threshold, both_present
+        )
     return is_successful, difference, pct_difference
 
 
@@ -539,6 +543,9 @@ def join_and_unpivot(
 
         # Reset threshold so the value of the sensitivity does not confuse users
         threshold = pa.repeat(validation.threshold, num_rows)
+        if validation.abs_threshold is not None:
+            # No percent threshold applied, so leave pct_threshold null.
+            threshold = pa.nulls(num_rows, pa.float64())
 
         # Build the report slice for this validation
         validation_name_col = pa.repeat(col, num_rows)
@@ -710,3 +717,23 @@ def _get_summary(
 
 def _count_true(condition):
     return int(pc.sum(pc.fill_null(condition, False)).as_py())
+
+
+def _abs_threshold_status(src_col, tgt_col, difference, abs_threshold, both_present):
+    """Fork: success when |target - source| <= abs_threshold, null == null passes.
+
+    difference is in the aggregate's own unit, epoch seconds for dates and
+    timestamps (see _compare_numeric_aggregate).
+    """
+    both_null = pc.and_kleene(
+        pc.is_null(src_col, nan_is_null=True),
+        pc.is_null(tgt_col, nan_is_null=True),
+    )
+    if both_present is not None:
+        both_null = pc.and_kleene(both_present, both_null)
+    within = pc.fill_null(pc.less_equal(pc.abs(difference), abs_threshold), False)
+    return pc.if_else(
+        pc.or_kleene(both_null, within),
+        consts.VALIDATION_STATUS_SUCCESS,
+        consts.VALIDATION_STATUS_FAIL,
+    )

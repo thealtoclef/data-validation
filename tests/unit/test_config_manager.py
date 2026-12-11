@@ -917,3 +917,64 @@ def test_auto_list_primary_keys(module_under_test, source_pks, target_pks, expec
         SAMPLE_ROW_CONFIG, source_client, target_client, verbose=False
     )
     assert config_manager.auto_list_primary_keys() == expected
+
+
+def test_abs_threshold_property(module_under_test):
+    config_manager = module_under_test.ConfigManager(
+        SAMPLE_CONFIG, MockIbisClient(), MockIbisClient(), verbose=False
+    )
+    assert config_manager.abs_threshold is None
+
+    config = dict(SAMPLE_CONFIG, **{consts.CONFIG_ABS_THRESHOLD: 3600.0})
+    config[consts.CONFIG_THRESHOLD] = 0.0
+    config_manager = module_under_test.ConfigManager(
+        config, MockIbisClient(), MockIbisClient(), verbose=False
+    )
+    assert config_manager.abs_threshold == 3600.0
+
+
+def test_abs_threshold_with_threshold_raises(module_under_test):
+    config = dict(SAMPLE_CONFIG, **{consts.CONFIG_ABS_THRESHOLD: 3600.0})
+    config[consts.CONFIG_THRESHOLD] = 5.0
+    config_manager = module_under_test.ConfigManager(
+        config, MockIbisClient(), MockIbisClient(), verbose=False
+    )
+    with pytest.raises(ValueError, match="cannot both be set"):
+        config_manager.abs_threshold
+
+
+@pytest.mark.parametrize("abs_threshold", [None, 7200.0])
+def test_build_config_manager_abs_threshold(module_under_test, abs_threshold):
+    """abs_threshold is stored only when set, so existing YAML configs are unchanged."""
+    config_manager = module_under_test.ConfigManager.build_config_manager(
+        config_type=consts.COLUMN_VALIDATION,
+        source_conn_name="src",
+        target_conn_name="tgt",
+        table_obj={consts.CONFIG_TABLE_NAME: "t"},
+        labels=[],
+        threshold=0.0,
+        format=consts.FORMAT_TYPE_TABLE,
+        abs_threshold=abs_threshold,
+        source_client=MockIbisClient(),
+        target_client=MockIbisClient(),
+    )
+    assert (consts.CONFIG_ABS_THRESHOLD in config_manager.config) == (
+        abs_threshold is not None
+    )
+    assert config_manager.abs_threshold == abs_threshold
+
+
+def test_build_config_manager_abs_threshold_with_threshold_raises(module_under_test):
+    with pytest.raises(ValueError, match="cannot both be set"):
+        module_under_test.ConfigManager.build_config_manager(
+            config_type=consts.COLUMN_VALIDATION,
+            source_conn_name="src",
+            target_conn_name="tgt",
+            table_obj={consts.CONFIG_TABLE_NAME: "t"},
+            labels=[],
+            threshold=1.0,
+            format=consts.FORMAT_TYPE_TABLE,
+            abs_threshold=7200.0,
+            source_client=MockIbisClient(),
+            target_client=MockIbisClient(),
+        )

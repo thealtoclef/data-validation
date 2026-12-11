@@ -991,6 +991,7 @@ def _configure_column_parser(column_parser):
         default=0.0,
         help="Float max threshold for percent difference",
     )
+    _add_abs_threshold_argument(optional_arguments)
     optional_arguments.add_argument(
         "--filters",
         "-filters",
@@ -1215,6 +1216,7 @@ def _configure_custom_query_column_parser(custom_query_column_parser):
         default=0.0,
         help="Float max threshold for percent difference",
     )
+    _add_abs_threshold_argument(optional_arguments)
 
     # Group required arguments
     required_arguments = custom_query_column_parser.add_argument_group(
@@ -1948,6 +1950,9 @@ def get_pre_build_configs(args: "Namespace", validate_cmd: str) -> List[Dict]:
             consts.CONFIG_ROW_HASH: getattr(args, consts.CONFIG_ROW_HASH, None),
             consts.CONFIG_RUN_ID: getattr(args, consts.CONFIG_RUN_ID, None),
             "verbose": args.verbose,
+            consts.CONFIG_ABS_THRESHOLD: getattr(
+                args, consts.CONFIG_ABS_THRESHOLD, None
+            ),
         }
 
         if (
@@ -1998,3 +2003,19 @@ def get_pre_build_configs(args: "Namespace", validate_cmd: str) -> List[Dict]:
             pre_build_configs_list.append(pre_build_configs)
 
     return pre_build_configs_list
+
+
+def _add_abs_threshold_argument(optional_arguments):
+    """Fork: add --abs-threshold, the absolute alternative to --threshold."""
+    optional_arguments.add_argument(
+        "--abs-threshold",
+        "-ath",
+        dest=consts.CONFIG_ABS_THRESHOLD,
+        type=threshold_float,
+        default=None,
+        help=(
+            "Float max threshold for absolute difference |target - source|, in the "
+            "aggregate's own unit (seconds for date and timestamp aggregates). "
+            "Cannot be combined with --threshold"
+        ),
+    )

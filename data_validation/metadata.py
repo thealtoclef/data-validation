@@ -34,6 +34,7 @@ class ValidationMetadata(object):
     primary_keys: list
     num_random_rows: int
     threshold: float
+    abs_threshold: typing.Optional[float] = None
 
     def get_table_name(self, result_type: str) -> str:
         if result_type == consts.RESULT_TYPE_SOURCE:
