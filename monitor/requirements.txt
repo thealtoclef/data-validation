@@ -1,0 +1,2 @@
+apprise>=1.9,<2
+pydantic-settings[yaml]>=2.6,<3
